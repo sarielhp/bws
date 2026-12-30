@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require 'digest'
+require 'etc'
 require 'fileutils'
 require 'json'
 require 'open3'
@@ -494,20 +495,51 @@ module Tooling
     sources = artifacts
     targets.each_key { |source| raise "installation source is not a declared artifact: #{source}" unless sources.key?(source) }
     script('build')
-    targets.each do |source, destination|
-      built = contained_path(source)
-      raise "installation target must be absolute: #{destination}" unless destination.start_with?('/')
-      raise "installation target cannot be a symlink: #{destination}" if File.symlink?(destination)
-      raise "installation target cannot be a directory: #{destination}" if File.directory?(destination)
-
-      FileUtils.mkdir_p(File.dirname(destination))
-      next puts("#{destination} is already up to date") if installed?(built, destination)
-
-      replace_file(built, destination)
-      raise "installed artifact mismatch: #{destination}" unless Digest::SHA256.file(built) == Digest::SHA256.file(destination)
-      raise "installed permissions mismatch: #{destination}" unless File.stat(built).mode == File.stat(destination).mode
-    end
+    targets.each { |source, destination| install_target(contained_path(source), destination) }
     puts 'Installation verified'
+  end
+
+  def install_target(built, destination)
+    raise "installation target must be absolute: #{destination}" unless destination.start_with?('/')
+    raise "installation target cannot be a directory: #{destination}" if File.directory?(destination)
+
+    installer = bin_installer_for(destination)
+    arch_link = installer && File.symlink?(destination) && File.readlink(destination) == '_arch_exec'
+    raise "installation target cannot be a symlink: #{destination}" if File.symlink?(destination) && !arch_link
+
+    return install_via_bin_installer(installer, built, destination) if installer
+
+    FileUtils.mkdir_p(File.dirname(destination))
+    return puts("#{destination} is already up to date") if installed?(built, destination)
+
+    replace_file(built, destination)
+    raise "installed artifact mismatch: #{destination}" unless Digest::SHA256.file(built) == Digest::SHA256.file(destination)
+    raise "installed permissions mismatch: #{destination}" unless File.stat(built).mode == File.stat(destination).mode
+  end
+
+  def install_via_bin_installer(installer, built, destination)
+    ok = system(installer, '--dir', File.dirname(destination), '--name', File.basename(destination), built)
+    raise "install_bin failed: #{destination}" unless ok
+
+    actual = arch_installed_path(destination)
+    raise "installed artifact mismatch: #{destination}" unless Digest::SHA256.file(built) == Digest::SHA256.file(actual)
+    raise "installed binary not executable: #{actual}" unless File.executable?(actual)
+  end
+
+  def bin_installer_for(destination)
+    installer = File.expand_path('~/bin/install_bin')
+    dispatcher = File.join(File.dirname(destination), '_arch_exec')
+    return installer if File.executable?(installer) && File.exist?(dispatcher)
+
+    nil
+  end
+
+  def arch_installed_path(destination)
+    return destination unless File.symlink?(destination) && File.readlink(destination) == '_arch_exec'
+
+    uname = Etc.uname
+    platform = "#{uname[:sysname].downcase}-#{uname[:machine]}"
+    File.join(File.dirname(destination), 'arch', platform, File.basename(destination))
   end
 
   # True when destination already holds built's bytes and permissions.
